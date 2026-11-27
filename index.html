@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en" style="background:#0a0d16">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <meta name="theme-color" content="#0a0d16" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="description" content="Coil: peer-to-peer multiplayer snake. Play bots, a friend on the same keyboard, or up to 4 players online." />
+    <meta name="apple-mobile-web-app-title" content="Coil" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <title>Coil</title>
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <style>
+      /* Boot splash: painted before any JS or the main stylesheet, faded out after the first screen renders. */
+      html, body { margin: 0; height: 100%; background: #0a0d16; }
+      #boot {
+        position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px;
+        background: radial-gradient(110% 70% at 50% 35%, #17203a 0%, #0a0d16 70%);
+        transition: opacity 0.35s ease-out;
+        font: 800 clamp(48px, 15vw, 96px) / 1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        color: #4ade80; letter-spacing: 0.04em;
+      }
+      #boot.done { opacity: 0; pointer-events: none; }
+      #boot .bar { position: relative; width: min(46vw, 200px); height: 3px; border-radius: 3px; background: rgba(74, 222, 128, 0.2); overflow: hidden; }
+      #boot .bar i { position: absolute; top: 0; bottom: 0; width: 40%; border-radius: 3px; background: #4ade80; animation: boot-bar 1.1s ease-in-out infinite; }
+      @keyframes boot-bar { from { left: -40%; } to { left: 100%; } }
+      @media (prefers-reduced-motion: reduce) { #boot .bar i { animation: none; left: 30%; } }
+    </style>
+  </head>
+  <body>
+    <div id="boot" role="status" aria-label="Loading Coil">
+      <div aria-hidden="true">COIL</div>
+      <div class="bar" aria-hidden="true"><i></i></div>
+    </div>
+    <div id="ui"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
