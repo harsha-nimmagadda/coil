@@ -40,10 +40,20 @@ const WARN_SEC = 3;
 export class Renderer {
   readonly fx = new Fx();
   private ctx: CanvasRenderingContext2D;
+  /** Static layer: floor + walls + closed rings, rebuilt only when size/inset/theme change. */
   private floor: HTMLCanvasElement | null = null;
   private floorKey = '';
+  private floorTheme: Theme | null = null;
   layout: BoardLayout = { cs: 10, ox: 0, oy: 0, dpr: 1 };
   private lastNow = 0;
+  /** CSS size of the canvas, tracked by ResizeObserver (never read from layout inside the frame). */
+  private cssW = 0;
+  private cssH = 0;
+  private ro: ResizeObserver | null = null;
+  private sizedFor = '';
+  private tagWidths = new Map<string, number>();
+  /** Device-pixel cap: 3x phones draw 2.25x the pixels of 2x for no visible gain. */
+  maxDpr = 2;
 
   constructor(
     readonly canvas: HTMLCanvasElement,
@@ -52,19 +62,43 @@ export class Renderer {
     const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) throw new Error('Canvas 2D is not available');
     this.ctx = ctx;
+    const measure = () => {
+      this.cssW = canvas.clientWidth;
+      this.cssH = canvas.clientHeight;
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      this.ro = new ResizeObserver((entries) => {
+        const r = entries[entries.length - 1]!.contentRect;
+        this.cssW = r.width;
+        this.cssH = r.height;
+      });
+      this.ro.observe(canvas);
+    } else {
+      window.addEventListener('resize', measure);
+    }
+  }
+
+  dispose(): void {
+    this.ro?.disconnect();
+    this.ro = null;
   }
 
   /** Match the backing store to the element's CSS size x devicePixelRatio. */
   private syncSize(cols: number, rows: number): void {
-    const dpr = Math.min(3, window.devicePixelRatio || 1);
-    const cw = Math.max(1, Math.round(this.canvas.clientWidth * dpr));
-    const ch = Math.max(1, Math.round(this.canvas.clientHeight * dpr));
+    const dpr = Math.min(this.maxDpr, window.devicePixelRatio || 1);
+    const cw = Math.max(1, Math.round(this.cssW * dpr));
+    const ch = Math.max(1, Math.round(this.cssH * dpr));
     if (this.canvas.width !== cw || this.canvas.height !== ch) {
       this.canvas.width = cw;
       this.canvas.height = ch;
     }
-    const f = fitBoard(cw, ch, cols, rows, Math.round(4 * dpr));
-    this.layout = { ...f, dpr };
+    const l = this.layout;
+    if (l.dpr !== dpr || this.sizedFor !== `${cw}x${ch}:${cols}x${rows}`) {
+      const f = fitBoard(cw, ch, cols, rows, Math.round(4 * dpr));
+      this.layout = { ...f, dpr };
+      this.sizedFor = `${cw}x${ch}:${cols}x${rows}`;
+    }
   }
 
   /** Convert a client (CSS px) point to board cell coordinates (fractional). */
@@ -95,8 +129,8 @@ export class Renderer {
     ctx.fillStyle = t.bg;
     ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
 
-    this.drawFloor(W, H);
-    this.drawWalls(s, v.now);
+    this.drawStatic(s);
+    this.drawWallWarning(s, v.now);
     this.drawTunnels(s, v.now);
     this.drawPickups(s, v.now);
 
@@ -118,11 +152,14 @@ export class Renderer {
 
   // ---- board ------------------------------------------------------------------------------
 
-  private drawFloor(W: number, H: number): void {
+  /** Floor, walls and closed-ring hatching, cached in one offscreen canvas per (size, inset, theme). */
+  private drawStatic(s: GameState): void {
+    const { width: W, height: H } = s.config;
     const { cs, ox, oy } = this.layout;
-    const key = `${W}x${H}@${cs}`;
-    if (!this.floor || this.floorKey !== key) {
-      const c = document.createElement('canvas');
+    const key = `${W}x${H}@${cs}:${s.inset}`;
+    if (!this.floor || this.floorKey !== key || this.floorTheme !== this.theme) {
+      this.floorTheme = this.theme;
+      const c = this.floor ?? document.createElement('canvas');
       c.width = W * cs;
       c.height = H * cs;
       const g = c.getContext('2d')!;
@@ -133,6 +170,7 @@ export class Renderer {
       g.fillStyle = this.theme.grid;
       for (let x = 1; x < W; x++) g.fillRect(x * cs, 0, 1, c.height);
       for (let y = 1; y < H; y++) g.fillRect(0, y * cs, c.width, 1);
+      this.drawWalls(g, s, 0, 0);
       this.floor = c;
       this.floorKey = key;
     }
@@ -140,9 +178,8 @@ export class Renderer {
   }
 
   /** Fill ring band r0..r1 (inclusive) of the board. */
-  private ringBand(W: number, H: number, r0: number, r1: number): void {
-    const { cs, ox, oy } = this.layout;
-    const ctx = this.ctx;
+  private ringBand(ctx: CanvasRenderingContext2D, ox: number, oy: number, W: number, H: number, r0: number, r1: number): void {
+    const { cs } = this.layout;
     const n = r1 - r0 + 1;
     const x0 = ox + r0 * cs;
     const y0 = oy + r0 * cs;
@@ -155,13 +192,12 @@ export class Renderer {
     ctx.fillRect(x0 + w - n * cs, y0 + n * cs, n * cs, h - 2 * n * cs);
   }
 
-  private drawWalls(s: GameState, now: number): void {
+  private drawWalls(ctx: CanvasRenderingContext2D, s: GameState, ox: number, oy: number): void {
     const { width: W, height: H } = s.config;
-    const { cs, ox, oy } = this.layout;
-    const ctx = this.ctx;
+    const { cs } = this.layout;
     const t = this.theme;
     ctx.fillStyle = t.wall;
-    this.ringBand(W, H, 0, s.inset);
+    this.ringBand(ctx, ox, oy, W, H, 0, s.inset);
     // Diagonal hatching on closed rings (not the permanent border) so they read as "arena closed".
     if (s.inset > 0) {
       ctx.save();
@@ -186,7 +222,13 @@ export class Renderer {
     ctx.lineWidth = Math.max(1, Math.round(cs * 0.1));
     const lw = ctx.lineWidth / 2;
     ctx.strokeRect(ox + r * cs - lw, oy + r * cs - lw, (W - 2 * r) * cs + lw * 2, (H - 2 * r) * cs + lw * 2);
+  }
 
+  private drawWallWarning(s: GameState, now: number): void {
+    const { width: W, height: H } = s.config;
+    const { ox, oy } = this.layout;
+    const ctx = this.ctx;
+    const t = this.theme;
     // Next ring warning: pulsing red band.
     const ticks = ticksUntilShrink(s);
     if (ticks !== null && s.phase === 'playing' && ticks <= WARN_SEC * s.config.tickRate) {
@@ -194,7 +236,7 @@ export class Renderer {
       const pulse = 0.5 + 0.5 * Math.sin(now / (urgency > 0.6 ? 70 : 130));
       ctx.globalAlpha = 0.18 + 0.4 * pulse * (0.5 + urgency * 0.5);
       ctx.fillStyle = t.warn;
-      this.ringBand(W, H, s.inset + 1, s.inset + 1);
+      this.ringBand(ctx, ox, oy, W, H, s.inset + 1, s.inset + 1);
       ctx.globalAlpha = 1;
     }
   }
@@ -413,7 +455,14 @@ export class Renderer {
     const px = Math.max(10 * dpr, Math.min(cs * 0.62, 14 * dpr));
     ctx.font = font(t, px);
     const label = you ? `${sn.name} (you)` : sn.name;
-    const w = ctx.measureText(label).width + px * 0.9;
+    const tk = `${px}|${label}`;
+    let tw = this.tagWidths.get(tk);
+    if (tw === undefined) {
+      if (this.tagWidths.size > 64) this.tagWidths.clear();
+      tw = ctx.measureText(label).width;
+      this.tagWidths.set(tk, tw);
+    }
+    const w = tw + px * 0.9;
     const h = px * 1.45;
     let x = ox + head.x * cs - w / 2;
     let y = oy + head.y * cs - cs * 0.75 - h;

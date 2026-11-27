@@ -31,11 +31,11 @@ export type ToHost =
 
 /** Host -> guest. `state` fields are raw (validated by the session with the engine's parser). */
 export type ToGuest =
-  | { t: 'welcome'; v: number; id: PlayerId; lobby: Lobby }
+  | { t: 'welcome'; v: number; id: PlayerId; lobby: Lobby; snapToken?: string }
   | { t: 'reject'; reason: string }
   | { t: 'lobby'; lobby: Lobby }
-  | { t: 'start'; state: unknown }
-  | { t: 'snap'; state: unknown; events: GameEvent[] }
+  | { t: 'start'; state: unknown; m?: number }
+  | { t: 'snap'; state: unknown; events: GameEvent[]; m?: number }
   | { t: 'toLobby' }
   | { t: 'chat'; line: ChatLine }
   | { t: 'closed'; reason: string }
@@ -153,13 +153,26 @@ export function parseToHost(raw: unknown): ToHost | null {
   }
 }
 
+const parseMatchNo = (x: unknown): number | undefined => (isInt(x, 0, 1_000_000_000) ? x : undefined);
+
+/** Metadata the guest puts on its second (snapshot) PeerJS connection. */
+export interface SnapChannelMeta {
+  snap: true;
+  token: string;
+}
+export function parseSnapMeta(x: unknown): SnapChannelMeta | null {
+  if (!isObj(x) || x.snap !== true || typeof x.token !== 'string' || x.token.length === 0 || x.token.length > 128) return null;
+  return { snap: true, token: x.token };
+}
+
 export function parseToGuest(raw: unknown): ToGuest | null {
   if (!isObj(raw) || typeof raw.t !== 'string') return null;
   switch (raw.t) {
     case 'welcome': {
       const lobby = parseLobby(raw.lobby);
       if (!lobby || !isPid(raw.id) || !Number.isInteger(raw.v)) return null;
-      return { t: 'welcome', v: raw.v as number, id: raw.id, lobby };
+      const snapToken = typeof raw.snapToken === 'string' && raw.snapToken.length > 0 && raw.snapToken.length <= 128 ? raw.snapToken : undefined;
+      return { t: 'welcome', v: raw.v as number, id: raw.id, lobby, snapToken };
     }
     case 'reject':
       return { t: 'reject', reason: typeof raw.reason === 'string' ? raw.reason.slice(0, 200) : 'The host did not let you in.' };
@@ -168,9 +181,9 @@ export function parseToGuest(raw: unknown): ToGuest | null {
       return lobby ? { t: 'lobby', lobby } : null;
     }
     case 'start':
-      return isObj(raw.state) ? { t: 'start', state: raw.state } : null;
+      return isObj(raw.state) ? { t: 'start', state: raw.state, m: parseMatchNo(raw.m) } : null;
     case 'snap':
-      return isObj(raw.state) ? { t: 'snap', state: raw.state, events: parseEvents(raw.events) } : null;
+      return isObj(raw.state) ? { t: 'snap', state: raw.state, events: parseEvents(raw.events), m: parseMatchNo(raw.m) } : null;
     case 'toLobby':
       return { t: 'toLobby' };
     case 'chat': {

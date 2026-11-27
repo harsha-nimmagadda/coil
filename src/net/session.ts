@@ -11,6 +11,7 @@ import {
   mergeSettings,
   parseDirs,
   parseToGuest,
+  parseSnapMeta,
   parseToHost,
   sanitizeChat,
   sanitizeName,
@@ -23,12 +24,26 @@ export const PING_INTERVAL_MS = 2_000;
 const HELLO_TIMEOUT_MS = 8_000;
 const JOIN_TIMEOUT_MS = 12_000;
 const CLOSE_DELAY_MS = 250;
+/** PeerJS's JSON channel dies/errs at 16300 bytes; stay well below. */
+export const MAX_SNAP_BYTES = 15_000;
+
+function newToken(): string {
+  const a = new Uint8Array(16);
+  const c = (globalThis as { crypto?: Crypto }).crypto;
+  if (c?.getRandomValues) c.getRandomValues(a);
+  else for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256);
+  return Array.from(a, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+const utf8Len = (s: string): number => (typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(s).length : s.length);
 
 export interface NetOptions {
   /** Validate an untrusted GameState from the wire (the engine's parseState). */
   validateState: (x: unknown) => GameState | null;
   /** Ping interval (tests lower it). */
   pingMs?: number;
+  /** Where to log recoverable problems (default console.warn). */
+  warn?: (msg: string) => void;
 }
 
 /** What the voice layer needs from a session. */
@@ -60,6 +75,10 @@ interface GuestConn {
   lastSeq: number;
   pid?: string;
   voice: boolean;
+  /** Secret the guest must present on its snapshot channel. */
+  snapToken: string;
+  /** Unordered snapshot channel, once open; null -> snapshots go over `t`. */
+  snap: Transport | null;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -78,6 +97,9 @@ export class HostCore implements HostSession {
   private conns = new Map<PlayerId, GuestConn>();
   private pending = new Set<Transport>();
   private inMatch = false;
+  private matchNo = 0;
+  private warnedBig = false;
+  private warn: (msg: string) => void;
   private closed = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private lastTimer = Date.now();
@@ -92,6 +114,7 @@ export class HostCore implements HostSession {
     private destroyRoom: () => void,
   ) {
     this.code = code;
+    this.warn = opts.warn ?? ((m) => console.warn(m));
     this._lobby = {
       code,
       slots: [
@@ -136,6 +159,7 @@ export class HostCore implements HostSession {
       t.close();
       return;
     }
+    if (t.meta !== undefined && t.meta !== null) return this.acceptSnapChannel(t);
     this.pending.add(t);
     const timeout = setTimeout(() => {
       if (this.pending.delete(t)) t.close();
@@ -161,6 +185,24 @@ export class HostCore implements HostSession {
     };
   }
 
+  /** A guest's second connection (snapshots). Unknown token, repeated or malformed -> closed. */
+  private acceptSnapChannel(t: Transport): void {
+    const meta = parseSnapMeta(t.meta);
+    const c = meta ? [...this.conns.values()].find((x) => x.snapToken === meta.token) : undefined;
+    if (!c || c.snap) {
+      t.onMessage = null;
+      t.onClose = null;
+      t.close();
+      return;
+    }
+    c.snap = t;
+    t.onMessage = null; // nothing is accepted from this channel
+    t.onError = null;
+    t.onClose = () => {
+      if (c.snap === t) c.snap = null; // fall back to the main channel; the guest stays
+    };
+  }
+
   private connOf(t: Transport): GuestConn | undefined {
     for (const c of this.conns.values()) if (c.t === t) return c;
     return undefined;
@@ -180,10 +222,10 @@ export class HostCore implements HostSession {
     if (!free) return this.reject(t, 'This room is full (4 players).');
     const id = free.id;
     const name = sanitizeName(msg.name, `Player ${id + 1}`);
-    const c: GuestConn = { id, t, lastRx: Date.now(), lastSeq: -1, pid: msg.pid, voice: false };
+    const c: GuestConn = { id, t, lastRx: Date.now(), lastSeq: -1, pid: msg.pid, voice: false, snapToken: newToken(), snap: null };
     this.conns.set(id, c);
     this._lobby.slots[id] = { id, kind: 'guest', name, ready: false };
-    send(t, { t: 'welcome', v: PROTOCOL_VERSION, id, lobby: this.snapshotLobby() });
+    send(t, { t: 'welcome', v: PROTOCOL_VERSION, id, lobby: this.snapshotLobby(), snapToken: c.snapToken });
     this.publish();
     this.systemChat(`${name} joined.`);
   }
@@ -232,6 +274,7 @@ export class HostCore implements HostSession {
     this.conns.delete(c.id);
     c.t.onMessage = null;
     c.t.onClose = null;
+    this.closeSnap(c);
     const name = this.slot(c.id).name;
     this._lobby.slots[c.id] = emptySlot(c.id);
     if (why !== 'left') setTimeout(() => c.t.close(), CLOSE_DELAY_MS);
@@ -239,6 +282,16 @@ export class HostCore implements HostSession {
     this.publish();
     this.systemChat(`${name} ${why === 'kicked' ? 'was kicked' : 'left'}.`);
     if (this.inMatch) this.onGuestLeft?.(c.id);
+  }
+
+  private closeSnap(c: GuestConn): void {
+    const s = c.snap;
+    c.snap = null;
+    if (s) {
+      s.onMessage = null;
+      s.onClose = null;
+      s.close();
+    }
   }
 
   private tick(): void {
@@ -313,15 +366,40 @@ export class HostCore implements HostSession {
   startMatch(state: GameState): void {
     if (this.closed) return;
     this.inMatch = true;
+    this.matchNo++;
     for (const c of this.conns.values()) c.lastSeq = -1;
-    const msg: ToGuest = { t: 'start', state };
+    const msg: ToGuest = { t: 'start', state, m: this.matchNo };
     for (const c of this.conns.values()) send(c.t, msg);
   }
 
   sendSnapshot(state: GameState, events: GameEvent[]): void {
     if (this.closed || !this.inMatch) return;
-    const msg: ToGuest = { t: 'snap', state, events };
-    for (const c of this.conns.values()) send(c.t, msg);
+    let msg: ToGuest = { t: 'snap', state, events, m: this.matchNo };
+    let bytes = utf8Len(JSON.stringify(msg));
+    if (bytes > MAX_SNAP_BYTES && events.length > 0) {
+      // Events are cosmetic; drop them before giving up on the tick.
+      msg = { t: 'snap', state, events: [], m: this.matchNo };
+      bytes = utf8Len(JSON.stringify(msg));
+    }
+    if (bytes > MAX_SNAP_BYTES) {
+      if (!this.warnedBig) {
+        this.warnedBig = true;
+        this.warn(`Snapshot is ${bytes} bytes (limit ${MAX_SNAP_BYTES}); skipping oversized snapshots.`);
+      }
+      return;
+    }
+    for (const c of this.conns.values()) {
+      const s = c.snap;
+      if (s) {
+        try {
+          s.send(msg);
+          continue;
+        } catch {
+          c.snap = null; // broken: fall back to the main channel for good
+        }
+      }
+      send(c.t, msg);
+    }
   }
 
   returnToLobby(): void {
@@ -359,6 +437,7 @@ export class HostCore implements HostSession {
       send(c.t, { t: 'closed', reason: 'The host closed the game.' });
       c.t.onMessage = null;
       c.t.onClose = null;
+      this.closeSnap(c);
     }
     for (const t of this.pending) {
       t.onMessage = null;
@@ -393,6 +472,8 @@ export class GuestCore implements GuestSession {
   private _lobby!: Lobby;
   private _myId: PlayerId = 0;
   private inMatch = false;
+  private match: number | undefined;
+  private snapT: Transport | null = null;
   private lastTick = -1;
   private seq = 0;
   private closed = false;
@@ -440,6 +521,7 @@ export class GuestCore implements GuestSession {
     access: PeerAccess | null,
     destroyRoom: () => void,
     pid?: string,
+    openSnapChannel?: (token: string) => Promise<Transport | null>,
   ): Promise<GuestCore> {
     const g = new GuestCore(code, t, opts, access, destroyRoom);
     return new Promise<GuestCore>((resolve, reject) => {
@@ -475,10 +557,40 @@ export class GuestCore implements GuestSession {
           t.onClose = () => g.shutdown('Connection to the host was lost.');
           g.timer = setInterval(() => g.tick(), opts.pingMs ?? PING_INTERVAL_MS);
           resolve(g);
+          if (msg.snapToken && openSnapChannel) {
+            openSnapChannel(msg.snapToken).then((st) => g.attachSnap(st), () => undefined);
+          }
         }
       };
       send(t, { t: 'hello', v: PROTOCOL_VERSION, name, pid });
     });
+  }
+
+  private attachSnap(st: Transport | null): void {
+    if (!st) return;
+    if (this.closed) {
+      st.close();
+      return;
+    }
+    this.snapT = st;
+    st.onMessage = (r) => {
+      const m = parseToGuest(r);
+      if (m && m.t === 'snap') this.receive(m); // only snapshots are accepted here
+    };
+    st.onError = null;
+    st.onClose = () => {
+      if (this.snapT === st) this.snapT = null; // host falls back to the main channel on its side
+    };
+  }
+
+  private closeSnap(): void {
+    const st = this.snapT;
+    this.snapT = null;
+    if (st) {
+      st.onMessage = null;
+      st.onClose = null;
+      st.close();
+    }
   }
 
   private receive(msg: ToGuest): void {
@@ -497,20 +609,23 @@ export class GuestCore implements GuestSession {
         const state = this.opts.validateState(msg.state);
         if (!state) return;
         this.inMatch = true;
+        this.match = msg.m;
         this.lastTick = state.tick;
         this.onMatchStart?.(state);
         return;
       }
       case 'snap': {
-        if (!this.inMatch) return;
+        // The snapshot channel is unordered relative to the main one: ignore snaps of another match.
+        if (!this.inMatch || msg.m !== this.match) return;
         const state = this.opts.validateState(msg.state);
-        if (!state || state.tick < this.lastTick) return;
+        if (!state || state.tick <= this.lastTick) return;
         this.lastTick = state.tick;
         this.onSnapshot?.(state, msg.events);
         return;
       }
       case 'toLobby':
         this.inMatch = false;
+        this.match = undefined;
         this.lastTick = -1;
         this.onReturnToLobby?.();
         return;
@@ -545,6 +660,7 @@ export class GuestCore implements GuestSession {
     this.t.onClose = null;
     this.t.close();
     this.voiceSubs.clear();
+    this.closeSnap();
     this.destroyRoom();
     this.onClosed?.(reason);
   }
@@ -574,6 +690,7 @@ export class GuestCore implements GuestSession {
     t.onMessage = null;
     t.onClose = null;
     this.voiceSubs.clear();
+    this.closeSnap();
     setTimeout(() => {
       t.close();
       this.destroyRoom();

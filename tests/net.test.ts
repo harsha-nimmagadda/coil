@@ -6,6 +6,7 @@ import { PROTOCOL_VERSION, parseToGuest, parseToHost } from '../src/net/protocol
 import { generateCode, normalizeCode } from '../src/net/roomCode';
 import { HostCore } from '../src/net/session';
 import { createMemoryPair } from '../src/net/transport';
+import type { Transport } from '../src/net/transport';
 
 const fakeState = (tick: number, extra: Record<string, unknown> = {}): GameState =>
   ({ tick, phase: 'playing', snakes: [], ...extra }) as unknown as GameState;
@@ -506,5 +507,193 @@ describe('voice', () => {
     expect(g.lobby.slots[0].voiceId).toBeUndefined();
     ep.setActive(false);
     await until(() => host.lobby.slots[1].voiceId === undefined);
+  });
+});
+
+describe('snapshot channel', () => {
+  /** Record the `t` of every message sent through a (host-side) transport. */
+  const spy = (t: Transport): string[] => {
+    const seen: string[] = [];
+    const orig = t.send.bind(t);
+    t.send = (d) => {
+      seen.push((d as { t: string }).t);
+      orig(d);
+    };
+    return seen;
+  };
+  const hubWith = async (mem: Parameters<typeof createMemoryHub>[1] = {}, warn?: (m: string) => void) => {
+    const hub = createMemoryHub({ validateState, pingMs: 100_000, warn }, mem);
+    const host = await hub.host('Hosty');
+    open.push(host);
+    const join = async (name: string) => {
+      const g = await hub.join(host.code, name);
+      open.push({ close: () => g.leave() });
+      await settle();
+      return g;
+    };
+    return { hub, host, join };
+  };
+
+  it('sends snapshots over the second channel once it is open; everything else stays on main', async () => {
+    const { hub, host, join } = await hubWith();
+    const g = await join('Ann');
+    const link = hub.links[0];
+    expect(link.snap).not.toBeNull();
+    const main = spy(link.main[0]);
+    const snap = spy(link.snap![0]);
+    const ticks: number[] = [];
+    g.onSnapshot = (s) => ticks.push(s.tick);
+    host.startMatch(fakeState(0));
+    host.sendSnapshot(fakeState(1), []);
+    host.sendSnapshot(fakeState(2), []);
+    host.sendChat('hi');
+    await until(() => ticks.length === 2);
+    expect(snap).toEqual(['snap', 'snap']);
+    expect(main).toContain('start');
+    expect(main).toContain('chat');
+    expect(main).not.toContain('snap');
+  });
+
+  it('falls back to the main channel when no snapshot channel exists', async () => {
+    const { hub, host, join } = await hubWith({ noSnapChannel: true });
+    const g = await join('Ann');
+    expect(hub.links[0].snap).toBeNull();
+    const main = spy(hub.links[0].main[0]);
+    const ticks: number[] = [];
+    g.onSnapshot = (s) => ticks.push(s.tick);
+    host.startMatch(fakeState(0));
+    host.sendSnapshot(fakeState(1), []);
+    await until(() => ticks.length === 1);
+    expect(main).toContain('snap');
+  });
+
+  it('falls back to main after the snapshot channel closes, without dropping the guest', async () => {
+    const { hub, host, join } = await hubWith();
+    const g = await join('Ann');
+    let closed = false;
+    g.onClosed = () => (closed = true);
+    const link = hub.links[0];
+    const main = spy(link.main[0]);
+    const ticks: number[] = [];
+    g.onSnapshot = (s) => ticks.push(s.tick);
+    host.startMatch(fakeState(0));
+    link.snap![1].close();
+    await settle();
+    host.sendSnapshot(fakeState(1), []);
+    await until(() => ticks.length === 1);
+    expect(main).toContain('snap');
+    expect(closed).toBe(false);
+    expect(host.lobby.slots[1].kind).toBe('guest');
+  });
+
+  it('rejects snapshot channels with an unknown token, a missing token or a second channel', async () => {
+    const { hub, host, join } = await hubWith();
+    await join('Ann');
+    const token = (hub.links[0].snap![0].meta as { token: string }).token;
+    const tryOpen = async (meta: unknown) => {
+      const [a, b] = createMemoryPair({ meta });
+      let closed = false;
+      b.onClose = () => (closed = true);
+      (host as HostCore).accept(a);
+      await settle();
+      return closed;
+    };
+    expect(await tryOpen({ snap: true, token: 'nope' })).toBe(true);
+    expect(await tryOpen({ snap: true })).toBe(true);
+    expect(await tryOpen('junk')).toBe(true);
+    expect(await tryOpen({ snap: true, token })).toBe(true); // already has one
+    expect(hub.links[0].snap![0].send).toBeDefined();
+  });
+
+  it('closes the snapshot channel when the guest leaves', async () => {
+    const { hub, join } = await hubWith();
+    const g = await join('Ann');
+    const sa = hub.links[0].snap![0] as unknown as { closed: boolean };
+    g.leave();
+    await until(() => sa.closed);
+  });
+
+  it('drops stale and out-of-order snapshots coming over the unordered channel', async () => {
+    const { host, join } = await hubWith({ snapDelay: (n) => (n === 0 ? 40 : 0) });
+    const g = await join('Ann');
+    const ticks: number[] = [];
+    g.onSnapshot = (s) => ticks.push(s.tick);
+    host.startMatch(fakeState(0));
+    host.sendSnapshot(fakeState(1), []); // arrives last
+    host.sendSnapshot(fakeState(2), []);
+    host.sendSnapshot(fakeState(3), []);
+    await sleep(80);
+    expect(ticks).toEqual([2, 3]);
+  });
+
+  it('drops snapshots of a previous match that arrive after the next start', async () => {
+    const { host, join } = await hubWith({ snapDelay: (n) => (n === 0 ? 50 : 0) });
+    const g = await join('Ann');
+    const ticks: number[] = [];
+    const starts: number[] = [];
+    g.onSnapshot = (s) => ticks.push(s.tick);
+    g.onMatchStart = (s) => starts.push(s.tick);
+    host.startMatch(fakeState(0));
+    host.sendSnapshot(fakeState(50), []); // delayed, belongs to match 1
+    await until(() => starts.length === 1);
+    host.returnToLobby();
+    await settle();
+    host.startMatch(fakeState(0));
+    await until(() => starts.length === 2);
+    host.sendSnapshot(fakeState(1), []);
+    await sleep(90);
+    expect(ticks).toEqual([1]);
+  });
+
+  it('ignores snapshots that arrive before start or after toLobby', async () => {
+    const { hub, host, join } = await hubWith();
+    const g = await join('Ann');
+    const ticks: number[] = [];
+    g.onSnapshot = (s) => ticks.push(s.tick);
+    // a snapshot injected on the snapshot channel before any match started
+    hub.links[0].snap![0].send({ t: 'snap', state: fakeState(9), events: [], m: 1 });
+    await settle();
+    host.startMatch(fakeState(0));
+    host.returnToLobby();
+    await settle();
+    hub.links[0].snap![0].send({ t: 'snap', state: fakeState(10), events: [], m: 1 });
+    await settle();
+    expect(ticks).toEqual([]);
+  });
+
+  it('skips oversized snapshots (logging once) without killing the connection', async () => {
+    const warns: string[] = [];
+    const { hub, host, join } = await hubWith({}, (m) => warns.push(m));
+    const g = await join('Ann');
+    let closed = false;
+    g.onClosed = () => (closed = true);
+    const ticks: number[] = [];
+    g.onSnapshot = (s) => ticks.push(s.tick);
+    host.startMatch(fakeState(0));
+    const big = { blob: 'x'.repeat(20_000) };
+    host.sendSnapshot(fakeState(1, big), []);
+    host.sendSnapshot(fakeState(2, big), []);
+    host.sendSnapshot(fakeState(3), []);
+    await until(() => ticks.length === 1);
+    expect(ticks).toEqual([3]);
+    expect(warns).toHaveLength(1);
+    expect(closed).toBe(false);
+    expect(hub.links[0].snap![0]).toBeDefined();
+    g.sendChat('still alive');
+    await settle();
+    expect(host.lobby.slots[1].kind).toBe('guest');
+  });
+
+  it('a non-fatal transport error (message too big) does not close the memory pipe', async () => {
+    const [a, b] = createMemoryPair();
+    let closed = false;
+    let errors = 0;
+    a.onClose = () => (closed = true);
+    b.onClose = () => (closed = true);
+    a.onError = () => errors++;
+    a.send({ t: 'x', pad: 'y'.repeat(17_000) });
+    await settle();
+    expect(errors).toBe(1);
+    expect(closed).toBe(false);
   });
 });

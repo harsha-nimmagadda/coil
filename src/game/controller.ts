@@ -21,6 +21,7 @@ import { h } from '../ui/dom';
 import { Hud } from '../ui/hud';
 import { toast } from '../ui/toast';
 import { GuestFeed } from './guestFeed';
+import { PERF_ENABLED, PerfMeter } from './perf';
 import { LocalSim } from './sim';
 
 export type GameMode = 'offline' | 'host' | 'guest';
@@ -60,6 +61,7 @@ export class GameController {
   private overFired = false;
   private warnedRing = -1;
   private hiddenTimer: ReturnType<typeof setInterval> | null = null;
+  private perf: PerfMeter;
   private chatBadge: HTMLElement | null = null;
   private pauseBtn: HTMLButtonElement | null = null;
   destroyed = false;
@@ -69,6 +71,7 @@ export class GameController {
     this.local = new Set([controls.wasd, controls.arrows, controls.touch].filter((x): x is PlayerId => x !== null));
     const canvas = h('canvas', { class: 'board' });
     this.renderer = new Renderer(canvas);
+    this.perf = new PerfMeter(document.body);
     this.hud = new Hud(this.local);
     this.stage = h('div', { class: 'stage' }, canvas, this.hud.center);
     this.el = h('div', { class: 'screen game-screen' }, this.hud.top, this.hud.players, this.stage);
@@ -165,8 +168,8 @@ export class GameController {
   snapshot(state: GameState, events: GameEvent[]): void {
     const feed = this.o.feed;
     if (!feed) return;
-    const before = feed.state;
-    if (feed.push(state, performance.now())) this.handleEvents(events, before, state);
+    // Buffered: events fire from frame() when playback reaches this snapshot.
+    feed.push(state, performance.now(), events);
   }
 
   /** Start a new match in this controller (rematch). */
@@ -215,11 +218,17 @@ export class GameController {
       alpha = this.o.sim.alpha;
     } else {
       const f = this.o.feed!;
+      for (const fe of f.update(now)) this.handleEvents(fe.events, fe.before, fe.after);
       prev = f.prev;
       state = f.state;
-      alpha = f.alpha(now);
+      alpha = f.alpha;
     }
+    const t0 = PERF_ENABLED ? performance.now() : 0;
     this.renderer.render({ prev, state, alpha, now, local: this.local });
+    if (PERF_ENABLED) {
+      const feed = this.o.feed;
+      this.perf.frame(now, performance.now() - t0, feed ? () => `buffer ${feed.delay.toFixed(0)} ms  behind ${feed.latest.tick - feed.state.tick} t` : undefined);
+    }
     this.hud.update(state, this.goUntil, now);
     this.shrinkWarning(state);
     if (state.phase === 'over' && !this.overFired) {
@@ -343,6 +352,8 @@ export class GameController {
     if (this.hiddenTimer) clearInterval(this.hiddenTimer);
     for (const d of this.detach.splice(0)) d();
     if (this.o.chat) this.o.chat.onUnread = null;
+    this.renderer.dispose();
+    this.perf.dispose();
     this.el.remove();
   }
 }

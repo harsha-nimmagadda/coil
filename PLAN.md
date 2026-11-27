@@ -44,3 +44,18 @@ tests/        Vitest.
 ```
 
 Online model: **host-authoritative**. Guests send turn inputs; the host runs `step()` at the tick rate and broadcasts a compact snapshot every tick. Guests render the latest snapshot, interpolating between the last two. Bots run on the host.
+
+## Performance rules (keep these when adding art)
+
+Budget: a mid-range phone must hold 60 fps. Current cost is ~0.4 ms of render() per frame on desktop; check with `?debug`.
+
+- **Static layer**: floor, walls and closed rings are baked into one offscreen canvas (`Renderer.drawStatic`) and rebuilt
+  only when size, inset or theme changes. Put any detailed background art (tiles, textures, wall sprites) there.
+- **Sprites**: pre-render each sprite (snake segments, heads per direction, pickups, power-up badges) once per cell size
+  into an offscreen canvas/atlas, then `drawImage` per frame. Never draw complex paths, gradients or text per object per frame.
+- **No per-frame `shadowBlur`, `filter` or large gradients**: bake glows into sprites.
+- **Pixels**: DPR is capped at 2 (`Renderer.maxDpr`). Lower it before adding effects if phones struggle.
+- **No layout reads in the frame**: canvas size comes from a ResizeObserver; HUD writes only when values change.
+- **No per-frame allocation in hot loops** (particles compact in place; cache text widths).
+- **Network**: snapshots go on an unordered channel; guests play back through a jitter buffer (`GuestFeed`),
+  ~1 tick + measured jitter behind the host. Keep snapshots well under 15 KB (they are 2–5 KB now).

@@ -49,9 +49,9 @@ export class Fx {
       p.vx *= drag;
       p.vy *= drag;
     }
-    this.particles = this.particles.filter((p) => p.life > 0);
+    compact(this.particles);
     for (const r of this.rings) r.life -= dt;
-    this.rings = this.rings.filter((r) => r.life > 0);
+    compact(this.rings);
   }
 
   draw(ctx: CanvasRenderingContext2D, cs: number, ox: number, oy: number): void {
@@ -77,4 +77,11 @@ export class Fx {
     this.particles = [];
     this.rings = [];
   }
+}
+
+/** Remove dead entries in place (no per-frame array allocation). */
+function compact<T extends { life: number }>(a: T[]): void {
+  let j = 0;
+  for (let i = 0; i < a.length; i++) if (a[i]!.life > 0) a[j++] = a[i]!;
+  a.length = j;
 }

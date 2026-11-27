@@ -27,6 +27,7 @@ function wrapConnection(conn: DataConnection): Transport {
     onClose: null,
     send: (data) => conn.send(data),
     close: () => conn.close(),
+    meta: conn.metadata,
   };
   conn.on('data', (d) => t.onMessage?.(d));
   let closed = false;
@@ -36,7 +37,11 @@ function wrapConnection(conn: DataConnection): Transport {
     t.onClose?.();
   };
   conn.on('close', fireClose);
-  conn.on('error', fireClose);
+  // PeerJS reports "message-too-big" as a connection 'error' although the link is fine: do not treat it as a close.
+  conn.on('error', (err) => {
+    if ((err as { type?: string } | null)?.type === 'message-too-big') t.onError?.(err);
+    else fireClose();
+  });
   // Underlying ICE connection dying does not always emit 'close' promptly.
   const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
   pc?.addEventListener('iceconnectionstatechange', () => {
@@ -134,6 +139,8 @@ export async function createHostRoom(onConnection: (t: Transport) => void): Prom
 
 export interface GuestLink extends PeerAccess {
   transport: Transport;
+  /** Open the second, unordered connection used for snapshots; resolves null if it cannot be opened. */
+  openSnapChannel(token: string): Promise<Transport | null>;
   destroy(): void;
 }
 
@@ -171,6 +178,32 @@ export async function connectToHost(code: string): Promise<GuestLink> {
     });
     return {
       transport,
+      openSnapChannel: (token) =>
+        new Promise<Transport | null>((resolve) => {
+          let done = false;
+          const finish = (t: Transport | null) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve(t);
+          };
+          // PeerJS 1.5.5 (bundler.mjs, Negotiator.startConnection): the RTCDataChannel is created with
+          // { ordered: !!options.reliable } and no maxRetransmits, so reliable:false = reliable-but-UNORDERED
+          // SCTP. A lost packet then delays only its own snapshot, never later ones (no head-of-line blocking).
+          const conn = peer.connect(peerIdFor(code), {
+            reliable: false,
+            serialization: 'json',
+            label: 'snap',
+            metadata: { snap: true, token },
+          });
+          const timer = setTimeout(() => {
+            conn.close();
+            finish(null);
+          }, OPEN_TIMEOUT_MS);
+          conn.on('open', () => finish(wrapConnection(conn)));
+          conn.on('error', () => finish(null));
+          conn.on('close', () => finish(null));
+        }),
       getPeer: () => peer,
       setOnCall: (fn) => {
         onCall = fn;

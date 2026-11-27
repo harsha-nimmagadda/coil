@@ -4,6 +4,7 @@ import { GuestCore, HostCore, NetOptions } from './session';
 import { connectToHost, createHostRoom } from './peer';
 import { normalizeCode, generateCode } from './roomCode';
 import { createMemoryPair } from './transport';
+import type { Transport } from './transport';
 
 export * from './api';
 export { NetError, describeNetError } from './errors';
@@ -27,19 +28,37 @@ export async function joinGame(code: string, name: string, opts: NetOptions): Pr
   const norm = normalizeCode(code);
   if (!norm) throw new NetError('unknown-code');
   const link = await connectToHost(norm);
-  return GuestCore.connect(norm, link.transport, name, opts, link, () => link.destroy(), link.getPeer()?.id);
+  return GuestCore.connect(norm, link.transport, name, opts, link, () => link.destroy(), link.getPeer()?.id, (token) => link.openSnapChannel(token));
+}
+
+/** Test knobs for the in-memory snapshot channel. */
+export interface MemoryOptions {
+  /** Never open the second channel (guests keep using the main one). */
+  noSnapChannel?: boolean;
+  /** Delivery delay (ms) for each host->guest message on the snapshot channel, by message index; use it to reorder. */
+  snapDelay?: (n: number) => number;
+}
+
+/** Both ends of one in-memory link: `[hostSide, guestSide]`. Tests may spy on / close these. */
+export interface MemoryLink {
+  main: [Transport, Transport];
+  snap: [Transport, Transport] | null;
 }
 
 export interface MemoryHub {
   host(name: string): Promise<HostSession>;
   join(code: string, name: string): Promise<GuestSession>;
+  /** One entry per successful join, in join order. */
+  readonly links: MemoryLink[];
 }
 
 /** In-memory hub for tests: same session classes, transports are in-process pipes. */
-export function createMemoryHub(opts: NetOptions): MemoryHub {
+export function createMemoryHub(opts: NetOptions, mem: MemoryOptions = {}): MemoryHub {
   const rooms = new Map<string, HostCore>();
   let n = 0;
+  const links: MemoryLink[] = [];
   return {
+    links,
     async host(name) {
       let code = generateCode();
       while (rooms.has(code)) code = generateCode();
@@ -52,8 +71,19 @@ export function createMemoryHub(opts: NetOptions): MemoryHub {
       const room = norm ? rooms.get(norm) : undefined;
       if (!norm || !room) throw new NetError('unknown-code');
       const [a, b] = createMemoryPair();
+      const link: MemoryLink = { main: [a, b], snap: null };
       room.accept(a);
-      return GuestCore.connect(norm, b, name, opts, null, () => undefined, `mem-${++n}`);
+      const opener = mem.noSnapChannel
+        ? undefined
+        : async (token: string): Promise<Transport | null> => {
+            const [sa, sb] = createMemoryPair({ meta: { snap: true, token }, delay: mem.snapDelay });
+            link.snap = [sa, sb];
+            room.accept(sa);
+            return sb;
+          };
+      const g = await GuestCore.connect(norm, b, name, opts, null, () => undefined, `mem-${++n}`, opener);
+      links.push(link);
+      return g;
     },
   };
 }

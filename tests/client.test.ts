@@ -123,16 +123,56 @@ describe('LocalSim', () => {
 });
 
 describe('GuestFeed', () => {
-  it('interpolates between the last two snapshots and ignores stale ones', () => {
+  const at = (a: GameState, tick: number) => ({ ...a, tick }) as GameState;
+
+  it('plays back smoothly behind the host and ignores stale/duplicate snapshots', () => {
     const a = createGame(cfg(2));
-    const b = { ...a, tick: 1 } as GameState;
+    const tickMs = 1000 / a.config.tickRate;
     const f = new GuestFeed(a, 0);
-    expect(f.push(b, 1000)).toBe(true);
-    expect(f.prev).toBe(a);
-    expect(f.alpha(1050)).toBeCloseTo(0.5);
-    expect(f.alpha(2000)).toBe(1);
-    expect(f.push(a, 1100)).toBe(false);
-    expect(f.state).toBe(b);
+    // Steady arrivals, one per tick.
+    for (let t = 1; t <= 20; t++) f.push(at(a, t), t * tickMs);
+    expect(f.push(at(a, 20), 2000)).toBe(false);
+    f.update(20 * tickMs);
+    expect(f.latest.tick).toBe(20);
+    // Playback sits a fraction of a tick to a few ticks behind the newest.
+    expect(f.state.tick).toBeLessThanOrEqual(20);
+    expect(f.state.tick).toBeGreaterThanOrEqual(16);
+    expect(f.prev.tick).toBe(f.state.tick - 1);
+  });
+
+  it('keeps moving through jittery bursts instead of stop-and-go', () => {
+    const a = createGame(cfg(2));
+    const tickMs = 1000 / a.config.tickRate;
+    const f = new GuestFeed(a, 0);
+    // Arrivals bunched in pairs: tick 2k-1 and 2k both arrive at time 2k*tickMs + 40ms.
+    let t = 1;
+    let last = -1;
+    let stalls = 0;
+    for (let now = 0; now < 6000; now += 16) {
+      while (t * tickMs + (t % 2 ? tickMs : 0) + 40 <= now) f.push(at(a, t), now), t++;
+      f.update(now);
+      const pos = f.prev.tick + f.alpha * (f.state.tick - f.prev.tick);
+      if (now > 1500) {
+        expect(pos).toBeGreaterThanOrEqual(last - 1e-9); // never backwards
+        if (pos - last < 1e-6) stalls++;
+      }
+      last = pos;
+    }
+    expect(stalls).toBeLessThan(5);
+  });
+
+  it('fires each snapshot\'s events once, when playback reaches it, with the right before/after', () => {
+    const a = createGame(cfg(2));
+    const tickMs = 1000 / a.config.tickRate;
+    const f = new GuestFeed(a, 0);
+    const fired: number[] = [];
+    for (let t = 1; t <= 10; t++) f.push(at(a, t), t * tickMs, [{ type: 'countdown', n: t }]);
+    // Out-of-order late arrival of an old tick is rejected only if already played past.
+    for (let now = 0; now < 3000; now += 16) for (const fe of f.update(now)) {
+      expect(fe.after.tick).toBe(fe.before.tick + 1);
+      for (const e of fe.events) if (e.type === 'countdown') fired.push(e.n);
+    }
+    expect(fired).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   });
 });
 
@@ -201,9 +241,9 @@ describe('online match over the memory hub', () => {
     let snaps = 0;
     for (const g of [g1, g2]) {
       g.onMatchStart = (s) => feeds.set(g, new GuestFeed(s, Date.now()));
-      g.onSnapshot = (s) => {
+      g.onSnapshot = (s, ev) => {
         snaps++;
-        feeds.get(g)!.push(s, Date.now());
+        feeds.get(g)!.push(s, Date.now(), ev);
       };
     }
     host.startMatch(sim.state);
@@ -220,10 +260,10 @@ describe('online match over the memory hub', () => {
       await sleep(0);
       sim.stepOnce();
     }
-    await until(() => feeds.get(g1)!.state.tick === sim.state.tick && feeds.get(g2)!.state.tick === sim.state.tick);
+    await until(() => feeds.get(g1)!.latest.tick === sim.state.tick && feeds.get(g2)!.latest.tick === sim.state.tick);
     expect(snaps).toBeGreaterThan(400);
-    expect(JSON.stringify(feeds.get(g1)!.state)).toBe(JSON.stringify(sim.state));
-    expect(JSON.stringify(feeds.get(g2)!.state)).toBe(JSON.stringify(sim.state));
+    expect(JSON.stringify(feeds.get(g1)!.latest)).toBe(JSON.stringify(sim.state));
+    expect(JSON.stringify(feeds.get(g2)!.latest)).toBe(JSON.stringify(sim.state));
     expect(sim.state.tick).toBeGreaterThan(100);
 
     // A guest leaves: its snake becomes a bot and the match goes on.

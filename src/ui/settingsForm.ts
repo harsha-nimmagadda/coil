@@ -5,6 +5,7 @@ import { h } from './dom';
 import { segmented, toggle } from './widgets';
 
 export const SPEEDS = [
+  { value: 6, text: 'Slow' },
   { value: 8, text: 'Chill' },
   { value: 10, text: 'Normal' },
   { value: 13, text: 'Fast' },
